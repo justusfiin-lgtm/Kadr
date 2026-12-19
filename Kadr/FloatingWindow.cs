@@ -59,6 +59,15 @@ public class FloatingWindow : Window
     /// <summary>Каждое перемещение окна «вверх» по стопке окон заменяем на «сразу под окном видео».</summary>
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        // Alt+I / Alt+Ш (закладка) делает окно видео; ловим по физической клавише (см. IsAltIKeyDown).
+        if (IsAltIKeyDown(msg, lParam))
+        {
+            Host?.AddBookmark();
+            handled = true;
+        }
+        // Символ после Alt+I поглощаем — без этого Windows ещё и пискнула бы.
+        if (IsAltIChar(msg, wParam))
+            handled = true;
         if (msg != WM_WINDOWPOSCHANGING || StayBelow?.Invoke() is not { } below || below == IntPtr.Zero)
             return IntPtr.Zero;
 

@@ -34,19 +34,40 @@ internal sealed class PlaybackActions(MpvPlayer player)
     /// «exact» обязателен: без него mpv перематывает к ближайшему опорному кадру, а в фильмах они
     /// бывают раз в 5–10 секунд — и «+5 секунд» превращается в +10.
     /// </remarks>
-    public void Seek(double seconds) =>
-        MpvPlayer.Try(() => player.Command("seek", Invariant(seconds), "relative+exact"));
+    public void Seek(double seconds)
+    {
+        var position = ReadNumber("time-pos");
+        var duration = ReadNumber("duration");
+        if (!MpvPlayer.Try(() => player.Command("seek", Invariant(seconds), "relative+exact")))
+            return;
+        // Надпись «00:42:17 / 01:58:03»: куда перемотали и сколько всего (пожелание пользователя 2026-12-19).
+        if (position is { } from && duration is { } total && total > 0)
+            Osd(TimeOfTotal(Math.Clamp(from + seconds, 0, total), total));
+    }
+
+    /// <summary>Перейти точно на <paramref name="seconds"/> (закладка); надпись — подпись и «время / длительность».</summary>
+    public void SeekTo(double seconds, string caption)
+    {
+        if (!MpvPlayer.Try(() => player.Command("seek", Invariant(seconds), "absolute+exact")))
+            return;
+        Osd(ReadNumber("duration") is { } total && total > 0
+            ? $"{caption}\n{TimeOfTotal(seconds, total)}"
+            : caption);
+    }
+
+    /// <summary>Сколько сейчас на часах фильма, секунды; null — файл не загружен.</summary>
+    public double? CurrentTime => ReadNumber("time-pos");
 
     /// <summary>
     /// Цифровой блок 0–9: перейти на <paramref name="percent"/> длительности (0 — в начало),
-    /// точно, с надписью «30% · 00:35:12».
+    /// точно, с надписью «30% · 00:35:12 / 01:58:03».
     /// </summary>
     public void SeekToPercent(int percent)
     {
         if (ReadNumber("duration") is not { } duration || duration <= 0)
             return;
         if (MpvPlayer.Try(() => player.Command("seek", Invariant(percent), "absolute-percent+exact")))
-            Osd($"{percent}% · {ControlPanelWindow.FormatTime(duration * percent / 100)}");
+            Osd($"{percent}% · {TimeOfTotal(duration * percent / 100, duration)}");
     }
 
     public void ChangeVolume(double delta)
@@ -112,6 +133,10 @@ internal sealed class PlaybackActions(MpvPlayer player)
 
     private double? ReadNumber(string property) =>
         double.TryParse(ReadText(property), CultureInfo.InvariantCulture, out var value) ? value : null;
+
+    /// <summary>«00:42:17 / 01:58:03».</summary>
+    private static string TimeOfTotal(double position, double duration) =>
+        $"{ControlPanelWindow.FormatTime(position)} / {ControlPanelWindow.FormatTime(duration)}";
 
     private static string Invariant(double value) => value.ToString(CultureInfo.InvariantCulture);
 

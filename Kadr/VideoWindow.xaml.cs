@@ -66,8 +66,23 @@ public partial class VideoWindow : Window
     /// <summary>Текущий файл уже загрузился — можно читать его время (для «продолжить с места»).</summary>
     private bool _fileLoaded;
 
-    /// <summary>С какой секунды продолжили текущий файл — для надписи; null — с начала.</summary>
+    /// <summary>С какой секунды открыли текущий файл (место остановки или закладка); null — с начала.</summary>
     private double? _resumedFrom;
+
+    /// <summary>Вторая строка надписи при загрузке файла: «Продолжение с …» или «Закладка: …»; null — нет.</summary>
+    private string? _loadCaption;
+
+    /// <summary>Открыть файл не с места остановки, а с заданной секунды (закладка) — с подписью для надписи.</summary>
+    private readonly record struct StartAt(double Position, string Caption);
+
+    /// <summary>
+    /// Окно видео только что стало активным от щелчка мыши, а до этого активной была другая программа:
+    /// такой щелчок только активирует окно и в полном экране панель не показывает (пожелание 2026-12-19).
+    /// </summary>
+    private bool _activatedByClick;
+
+    /// <summary>Текущее нажатие кнопки мыши — тот самый «активирующий» щелчок.</summary>
+    private bool _pressActivatedWindow;
 
     /// <summary>Окно-спутник до полного экрана; Bounds = null — его ещё ни разу не показывали.</summary>
     private readonly record struct SavedWindow(FloatingWindow Window, RECT? Bounds, bool Visible);
@@ -92,12 +107,36 @@ public partial class VideoWindow : Window
         _singleClickTimer.Tick += (_, _) => OnSingleClick();
 
         PlaceWindowsInitially();
-        SourceInitialized += (_, _) => RestorePlacement();
+        SourceInitialized += (_, _) =>
+        {
+            RestorePlacement();
+            HwndSource.FromHwnd(Hwnd)?.AddHook(WndProc);
+        };
         Loaded += OnLoaded;
         Closing += OnClosing;
     }
 
     private IntPtr Hwnd => new WindowInteropHelper(this).Handle;
+
+    /// <summary>Замечаем, что окно активировали щелчком мыши, уйдя из другой программы.</summary>
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        const int WM_ACTIVATE = 0x0006, WA_CLICKACTIVE = 2;
+        // Alt+I / Alt+Ш — закладка; ловим по физической клавише (см. IsAltIKeyDown).
+        if (IsAltIKeyDown(msg, lParam))
+        {
+            AddBookmark();
+            handled = true;
+        }
+        // Символ после Alt+I поглощаем — без этого Windows ещё и пискнула бы.
+        if (IsAltIChar(msg, wParam))
+            handled = true;
+        if (msg == WM_ACTIVATE)
+            // lParam — окно, которое было активным; Zero — оно из другой программы (или его нет).
+            _activatedByClick = (wParam.ToInt64() & 0xFFFF) == WA_CLICKACTIVE
+                && (lParam == IntPtr.Zero || !IsWindowOfThisProcess(lParam));
+        return IntPtr.Zero;
+    }
 
     /// <summary>Панель поднята над окном видео клавишей H — до повторного H или щелчка по видео.</summary>
     private bool _panelAboveVideo;
@@ -273,7 +312,8 @@ public partial class VideoWindow : Window
     /// Открыть один файл: плейлист заменяется всеми видео из его папки (без подпапок),
     /// играет именно этот файл (CLAUDE.md, раздел 6.1).
     /// </summary>
-    private void OpenFile(string path)
+    /// <param name="start">Открыть на этом месте и на паузе (переход к закладке из окна «Все закладки»).</param>
+    private void OpenFile(string path, StartAt? start = null)
     {
         // Ссылки (http://…, av://…) mpv открывает сам — папки у них нет.
         if (path.Contains("://"))
@@ -285,7 +325,7 @@ public partial class VideoWindow : Window
 
         path = Path.GetFullPath(path);
         _playlist.Replace(VideoFiles.FolderOf(path));
-        Play(_playlist.Find(path));
+        Play(_playlist.Find(path), paused: start is not null, start);
     }
 
     /// <summary>Открыть папку целиком (со всеми подпапками) и играть с первого файла.</summary>
@@ -302,8 +342,9 @@ public partial class VideoWindow : Window
         Play(_playlist.Items[0]);
     }
 
-    /// <param name="paused">Открыть на паузе (восстановление плейлиста при запуске).</param>
-    private void Play(PlaylistItem? item, bool paused = false)
+    /// <param name="paused">Открыть на паузе (восстановление плейлиста при запуске, переход к закладке).</param>
+    /// <param name="start">С какого места открыть вместо места остановки (закладка).</param>
+    private void Play(PlaylistItem? item, bool paused = false, StartAt? start = null)
     {
         if (item is null || _player is null)
             return;
@@ -313,8 +354,17 @@ public partial class VideoWindow : Window
         _playlist.Current = item;
         Title = $"{item.Name} — Kadr";
         _fileLoaded = false;
-        // Этот файл уже начинали смотреть — продолжаем с того же места.
-        _resumedFrom = IsUrl(item.Path) ? null : Storage.ResumePosition(item.Path);
+        if (start is { } at)
+        {
+            _resumedFrom = at.Position;
+            _loadCaption = $"{at.Caption} · {ControlPanelWindow.FormatTime(at.Position)}";
+        }
+        else
+        {
+            // Этот файл уже начинали смотреть — продолжаем с того же места.
+            _resumedFrom = IsUrl(item.Path) ? null : Storage.ResumePosition(item.Path);
+            _loadCaption = _resumedFrom is { } from ? $"Продолжение с {ControlPanelWindow.FormatTime(from)}" : null;
+        }
         if (paused)
             MpvPlayer.Try(() => _player.SetProperty("pause", "yes"));
         _player.LoadFile(item.Path, _resumedFrom);
@@ -367,11 +417,9 @@ public partial class VideoWindow : Window
     private void OnFileLoaded()
     {
         _fileLoaded = true;
-        // Имя файла в углу видео; если продолжили — и с какого места.
+        // Имя файла в углу видео; если открыли не с начала — и с какого места.
         var name = _playlist.Current?.Name ?? "";
-        _actions?.Osd(_resumedFrom is { } from
-            ? $"{name}\nПродолжение с {ControlPanelWindow.FormatTime(from)}"
-            : name);
+        _actions?.Osd(_loadCaption is { } caption ? $"{name}\n{caption}" : name);
     }
 
     /// <summary>
@@ -508,6 +556,10 @@ public partial class VideoWindow : Window
             BringGroupToFront();
         }
 
+        // Щелчок, которым окно только что активировали из другой программы, — только активация.
+        var activationClick = _activatedByClick;
+        _activatedByClick = false;
+
         if (e.ClickCount == 2)
         {
             // Второй щелчок двойного: отменяем отложенный одиночный.
@@ -518,6 +570,7 @@ public partial class VideoWindow : Window
         }
 
         _pressPoint = e.GetPosition(this);
+        _pressActivatedWindow = activationClick;
         CaptureMouse();
     }
 
@@ -551,7 +604,7 @@ public partial class VideoWindow : Window
         _pressPoint = null;
         ReleaseMouseCapture();
         // Ждём, не придёт ли второй щелчок: если придёт — это двойной щелчок, а не одиночный.
-        if (IsFullscreen)
+        if (IsFullscreen && !_pressActivatedWindow)
             _singleClickTimer.Start();
     }
 
@@ -565,8 +618,13 @@ public partial class VideoWindow : Window
     protected override void OnMouseWheel(MouseWheelEventArgs e)
     {
         base.OnMouseWheel(e);
+        // В полном экране размер окна не меняется — колёсико регулирует громкость (пожелание 2026-12-19):
+        // от себя — громче, шаг как у стрелок.
         if (IsFullscreen)
+        {
+            _actions?.ChangeVolume(PlaybackActions.VolumeStep * e.Delta / 120.0);
             return;
+        }
         _dockPanel = false;
         // Delta = 120 на один щелчок колёсика; тачпад присылает доли щелчка.
         ResizeAroundCenter(Math.Pow(WheelStep, e.Delta / 120.0));
@@ -594,7 +652,7 @@ public partial class VideoWindow : Window
         // С Shift работают только S, Z, X; с Ctrl — только A.
         var modifiers = Keyboard.Modifiers;
         var shift = modifiers == ModifierKeys.Shift;
-        var allowed = modifiers == ModifierKeys.None
+        var allowed = (modifiers == ModifierKeys.Alt && key == Key.I) || modifiers == ModifierKeys.None
             || (shift && key is Key.S or Key.Z or Key.X)
             || (modifiers == ModifierKeys.Control && key == Key.A);
         if (!allowed)
@@ -642,6 +700,9 @@ public partial class VideoWindow : Window
                 break;
             case Key.M:
                 _actions?.ToggleMute();
+                break;
+            case Key.I when modifiers == ModifierKeys.Alt:
+                AddBookmark();
                 break;
             case Key.A when modifiers == ModifierKeys.Control:
                 ToggleTopmost();

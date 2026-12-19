@@ -81,6 +81,50 @@ internal static class NativeMethods
         return (info.rcMonitor, info.rcWork);
     }
 
+    /// <summary>
+    /// Нажата физическая клавиша I/Ш вместе с Alt (скан-код 0x17, не автоповтор).
+    /// По скан-коду, а не по букве: так сочетание работает в любой раскладке.
+    /// Два случая (2026-12-19):
+    /// - левый Alt (и правый в английской раскладке) — Windows присылает WM_SYSKEYDOWN;
+    /// - правый Alt в русской раскладке — это AltGr (Ctrl+Alt, через него набирается ₽), и Windows
+    ///   присылает обычный WM_KEYDOWN, поэтому смотрим, зажат ли правый Alt.
+    /// </summary>
+    public static bool IsAltIKeyDown(int msg, IntPtr lParam)
+    {
+        const int WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, VK_RMENU = 0xA5;
+        var bits = lParam.ToInt64();
+        var scanCode = (bits >> 16) & 0xFF;
+        var altDown = ((bits >> 29) & 1) == 1;
+        var repeat = ((bits >> 30) & 1) == 1;
+        if (scanCode != 0x17 || repeat)
+            return false;
+        return (msg == WM_SYSKEYDOWN && altDown)
+            || (msg == WM_KEYDOWN && GetKeyState(VK_RMENU) < 0);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern short GetKeyState(int virtualKey);
+
+    /// <summary>
+    /// Символ, который Windows присылает после Alt+I (WM_SYSCHAR с «i» или «ш» в русской раскладке).
+    /// Если его не поглотить, Windows считает Alt+I несработавшим сочетанием и издаёт звук «бум».
+    /// </summary>
+    public static bool IsAltIChar(int msg, IntPtr wParam)
+    {
+        const int WM_SYSCHAR = 0x0106;
+        return msg == WM_SYSCHAR && char.ToLowerInvariant((char)wParam.ToInt64()) is 'i' or 'ш';
+    }
+
+    /// <summary>Окно принадлежит этой же программе (этому процессу).</summary>
+    public static bool IsWindowOfThisProcess(IntPtr hwnd)
+    {
+        GetWindowThreadProcessId(hwnd, out var pid);
+        return pid == Environment.ProcessId;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
     /// <summary>Попадает ли прямоугольник хоть на один монитор (монитор могли отключить).</summary>
     public static bool IsOnAnyMonitor(int left, int top, int width, int height)
     {

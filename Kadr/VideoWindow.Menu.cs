@@ -49,6 +49,7 @@ public partial class VideoWindow
         menu.Items.Add(Submenu("Скорость", SpeedItems()));
         // В полном экране размер окна задаёт экран, поэтому пункт недоступен.
         menu.Items.Add(Submenu("Размер окна", SizeItems(), enabled: hasVideo && !IsFullscreen));
+        menu.Items.Add(Submenu("Закладки", BookmarkItems()));
         menu.Items.Add(new Separator());
         menu.Items.Add(Item("Поверх всех окон", ToggleTopmost, "Ctrl+A", isChecked: Topmost));
         menu.Items.Add(Item("Полный экран", ToggleFullscreen, "F", isChecked: IsFullscreen));

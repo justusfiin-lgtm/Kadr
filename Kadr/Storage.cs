@@ -39,6 +39,27 @@ internal sealed class Session
     public ListOrder Order { get; set; } = ListOrder.Alphabetical;
 }
 
+/// <summary>Закладка в фильме: секунда и необязательное название.</summary>
+internal sealed class Bookmark
+{
+    public double Position { get; set; }
+    public string? Name { get; set; }
+    public DateTime Created { get; set; }
+
+    /// <summary>«00:42:17» или «00:42:17 — смешная сцена».</summary>
+    [JsonIgnore]
+    public string Label => string.IsNullOrWhiteSpace(Name)
+        ? ControlPanelWindow.FormatTime(Position)
+        : $"{ControlPanelWindow.FormatTime(Position)} — {Name}";
+}
+
+/// <summary>Закладки одного видеофайла (путь хранится как есть — для показа в окне «Все закладки»).</summary>
+internal sealed class BookmarkedFile
+{
+    public string Path { get; set; } = "";
+    public List<Bookmark> Bookmarks { get; set; } = [];
+}
+
 /// <summary>Где остановился просмотр одного файла.</summary>
 internal sealed class ResumePoint
 {
@@ -74,6 +95,7 @@ internal static class Storage
     private static readonly string SettingsPath = Path.Combine(Folder, "settings.json");
     private static readonly string ResumePath = Path.Combine(Folder, "resume.json");
     private static readonly string SessionPath = Path.Combine(Folder, "session.json");
+    private static readonly string BookmarksPath = Path.Combine(Folder, "bookmarks.json");
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -122,6 +144,72 @@ internal static class Storage
             foreach (var old in points.OrderByDescending(p => p.Value.SavedAt).Skip(MaxResumePoints).ToList())
                 points.Remove(old.Key);
         });
+    }
+
+    // ---------- Закладки (bookmarks.json; CLAUDE.md, раздел «Закладки») ----------
+    // Файл читается и пишется только при показе меню/окна закладок и при их изменении — во время
+    // просмотра к нему никто не обращается. Даже несколько тысяч закладок — это сотни КБ и миллисекунды.
+
+    /// <summary>Закладки изменились (в этом экземпляре плеера) — открытое окно «Все закладки» обновляется.</summary>
+    public static event Action? BookmarksChanged;
+
+    /// <summary>Все закладки всех файлов: ключ — путь в нижнем регистре.</summary>
+    public static Dictionary<string, BookmarkedFile> AllBookmarks() =>
+        Read<Dictionary<string, BookmarkedFile>>(BookmarksPath) ?? [];
+
+    /// <summary>Закладки одного файла по порядку времени.</summary>
+    public static List<Bookmark> BookmarksOf(string path) =>
+        AllBookmarks().GetValueOrDefault(ResumeKey(path))?.Bookmarks.OrderBy(b => b.Position).ToList() ?? [];
+
+    /// <summary>Поставить закладку; false — на этой секунде закладка уже есть.</summary>
+    public static bool AddBookmark(string path, double position)
+    {
+        var added = false;
+        UpdateBookmarks(all =>
+        {
+            var key = ResumeKey(path);
+            var file = all.GetValueOrDefault(key) ?? new BookmarkedFile { Path = Path.GetFullPath(path) };
+            if (file.Bookmarks.Any(b => Math.Floor(b.Position) == Math.Floor(position)))
+                return;
+            file.Bookmarks.Add(new Bookmark { Position = Math.Round(position, 1), Created = DateTime.Now });
+            file.Bookmarks.Sort((a, b) => a.Position.CompareTo(b.Position));
+            all[key] = file;
+            added = true;
+        });
+        return added;
+    }
+
+    /// <summary>Переименовать закладку; пустое название — закладка снова просто время.</summary>
+    public static void RenameBookmark(string path, double position, string? name) =>
+        UpdateBookmarks(all =>
+        {
+            if (Find(all, path, position) is { } bookmark)
+                bookmark.Name = string.IsNullOrWhiteSpace(name) ? null : name.Trim();
+        });
+
+    public static void RemoveBookmark(string path, double position) =>
+        UpdateBookmarks(all =>
+        {
+            var key = ResumeKey(path);
+            if (all.GetValueOrDefault(key) is not { } file)
+                return;
+            file.Bookmarks.RemoveAll(b => Same(b.Position, position));
+            if (file.Bookmarks.Count == 0)
+                all.Remove(key);
+        });
+
+    /// <summary>Удалить все закладки одного файла.</summary>
+    public static void RemoveAllBookmarks(string path) => UpdateBookmarks(all => all.Remove(ResumeKey(path)));
+
+    private static Bookmark? Find(Dictionary<string, BookmarkedFile> all, string path, double position) =>
+        all.GetValueOrDefault(ResumeKey(path))?.Bookmarks.FirstOrDefault(b => Same(b.Position, position));
+
+    private static bool Same(double a, double b) => Math.Abs(a - b) < 0.05;
+
+    private static void UpdateBookmarks(Action<Dictionary<string, BookmarkedFile>> change)
+    {
+        Update(BookmarksPath, change);
+        BookmarksChanged?.Invoke();
     }
 
     /// <summary>Пути в Windows не различают регистр — ключ всегда в нижнем регистре.</summary>
